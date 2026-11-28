@@ -1297,8 +1297,9 @@ app.MapPost("/api/procs/kill", (string? name, int? pid, ProcessMonitor procs, Co
 });
 
 // ?value=37: a number for a key that takes one (its settings give a range); see ShortcutValues
-app.MapPost("/api/run/{id}", (string id, bool? hold, string? value, ConfigStore cfg, PushStore push, AudioControl audio, ILogger<Program> log) =>
-    RunShortcutForPhone(cfg.Get(), id, log, push, audio, hold == true, value));
+// ?text=hello: text for a key that takes one (its settings ask for it); it goes into the program's environment, see ShortcutTexts
+app.MapPost("/api/run/{id}", (string id, bool? hold, string? value, string? text, ConfigStore cfg, PushStore push, AudioControl audio, ILogger<Program> log) =>
+    RunShortcutForPhone(cfg.Get(), id, log, push, audio, hold == true, value, text: text));
 
 // Real icon for a shortcut: an image the user uploaded (settings page) takes priority; otherwise its program's own
 // icon, when its command is an actual file on disk. 404 when neither exists (shell addresses, protocol handlers,
@@ -1488,20 +1489,34 @@ public partial class Program
     /// POST /api/run/{id}. Why a shortcut failed stays in the agent log: an exception text can carry the configured
     /// command, its arguments, a key sequence or a working folder (Process.Start names the program and the folder).
     /// A refused value answers 400 with the agent's own reason (it names no configured text), and too many values for
-    /// one key in a second answer 429.
+    /// one key in a second answer 429. Text sent with the run is refused the same way, and the text itself is never
+    /// answered with, logged or put on the command line.
     /// </summary>
     internal static IResult RunShortcutForPhone(AgentConfig cfg, string id, ILogger log, PushStore push, AudioControl audio, bool hold = false,
-        string? value = null, ValueRateGate? gate = null)
+        string? value = null, ValueRateGate? gate = null, string? text = null, TextRateGate? textGate = null)
     {
         CheckedValue? number = null;
-        if (value is not null && cfg.Shortcuts.FirstOrDefault(s => s.Id == id) is { } sc)
+        CheckedText? message = null;
+        if (cfg.Shortcuts.FirstOrDefault(s => s.Id == id) is { } sc)
         {
-            if (hold) return Results.BadRequest(new { error = "A long press takes no value." });
-            if (ShortcutValues.Check(sc, value, out number) is { } refusal) return Results.BadRequest(new { error = refusal });
-            if (!(gate ?? ValueRateGate.Shared).TryTake(id))
-                return Results.Json(new { error = $"At most {ValueRateGate.PerSecond} values a second for one shortcut." }, statusCode: StatusCodes.Status429TooManyRequests);
+            if (value is not null)
+            {
+                if (hold) return Results.BadRequest(new { error = "A long press takes no value." });
+                if (ShortcutValues.Check(sc, value, out number) is { } refusal) return Results.BadRequest(new { error = refusal });
+                if (!(gate ?? ValueRateGate.Shared).TryTake(id))
+                    return Results.Json(new { error = $"At most {ValueRateGate.PerSecond} values a second for one shortcut." }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
+            // an empty text is no text: the run goes on as it always did and the variable stays unset
+            if (!string.IsNullOrEmpty(text))
+            {
+                if (hold) return Results.BadRequest(new { error = "A long press takes no text." });
+                if (ShortcutTexts.Check(sc, text) is { } refusal) return Results.BadRequest(new { error = refusal });
+                if (!(textGate ?? TextRateGate.Shared).TryTake(id))
+                    return Results.Json(new { error = $"At most {TextRateGate.PerSecond} texts a second for one shortcut." }, statusCode: StatusCodes.Status429TooManyRequests);
+                message = new CheckedText(text);
+            }
         }
-        return Shortcuts.Run(cfg, id, log, push, audio, hold, number) is { } error ? Results.Problem(HintOrGeneric(error)) : Results.Ok();
+        return Shortcuts.Run(cfg, id, log, push, audio, hold, number, message) is { } error ? Results.Problem(HintOrGeneric(error)) : Results.Ok();
     }
 
     /// <summary>
