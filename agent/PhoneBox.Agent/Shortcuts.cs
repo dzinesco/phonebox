@@ -32,7 +32,8 @@ public static class Shortcuts
 
     /// <returns>An error message, or null on success.</returns>
     /// <param name="number">A number for a key that takes one (see <see cref="ShortcutValues"/>); only a checked value gets here.</param>
-    public static string? Run(AgentConfig cfg, string id, ILogger log, PushStore? push = null, AudioControl? audio = null, bool hold = false, CheckedValue? number = null)
+    /// <param name="text">Text for a key that takes one (see <see cref="ShortcutTexts"/>); only checked text gets here.</param>
+    public static string? Run(AgentConfig cfg, string id, ILogger log, PushStore? push = null, AudioControl? audio = null, bool hold = false, CheckedValue? number = null, CheckedText? text = null)
     {
         var sc = cfg.Shortcuts.FirstOrDefault(s => s.Id == id);
         if (sc is null) return $"no such shortcut: {id}";
@@ -41,15 +42,17 @@ public static class Shortcuts
         {
             if (sc.LongPress is null || cfg.Shortcuts.FirstOrDefault(s => s.Id == sc.LongPress) is not { } held) return $"shortcut {id} has no long press";
             if (number is not null) return "a long press takes no value";
+            if (text is not null) return "a long press takes no text";
             sc = held;
         }
-        return RunCore(cfg, sc, log, push, audio, 0, number);
+        return RunCore(cfg, sc, log, push, audio, 0, number, text);
     }
 
-    private static string? RunCore(AgentConfig? cfg, Shortcut sc, ILogger log, PushStore? push, AudioControl? audio, int depth, CheckedValue? number = null)
+    private static string? RunCore(AgentConfig? cfg, Shortcut sc, ILogger log, PushStore? push, AudioControl? audio, int depth, CheckedValue? number = null, CheckedText? text = null)
     {
-        if (!sc.Toggle) return Execute(sc, log, cfg, depth, push, audio, number);
+        if (!sc.Toggle) return Execute(sc, log, cfg, depth, push, audio, number, text);
         if (number is not null) return "an on / off key takes no value";
+        if (text is not null) return "an on / off key takes no text";
         var on = State(sc, push, audio) ?? false;
         var target = on && sc.OffCmd is not null ? new Shortcut { Label = sc.Label, Cmd = sc.OffCmd, Args = sc.OffArgs, Cwd = sc.Cwd } : sc;
         var err = Execute(target, log, cfg, depth, push, audio);
@@ -249,11 +252,12 @@ public static class Shortcuts
     }
 
     /// <returns>An error message, or null on success.</returns>
-    public static string? Execute(Shortcut sc, ILogger log, AgentConfig? cfg = null, int depth = 0, PushStore? push = null, AudioControl? audio = null, CheckedValue? number = null)
+    public static string? Execute(Shortcut sc, ILogger log, AgentConfig? cfg = null, int depth = 0, PushStore? push = null, AudioControl? audio = null, CheckedValue? number = null, CheckedText? text = null)
     {
         try
         {
             if (number is not null && (sc.Value is null || !ShortcutValues.CanTake(sc))) throw new InvalidOperationException("this shortcut takes no value");
+            if (text is not null && !ShortcutTexts.CanTake(sc)) throw new InvalidOperationException("this shortcut takes no text");
             switch (sc.Cmd)
             {
                 case "builtin:cycle":
@@ -336,7 +340,7 @@ public static class Shortcuts
                     break;
 #endif
                 default:
-                    Start(sc, number);
+                    Start(sc, number, text);
                     break;
             }
             log.LogInformation("shortcut: {Label}", sc.Label);
@@ -356,23 +360,27 @@ public static class Shortcuts
     /// What a key starts. A key without a range starts as it always did: through the shell, with its configured text.
     /// A key with a range that names a program starts it directly, without the shell, with one argument each, and the
     /// agent's own text for the checked number as an argument of its own (<see cref="ShortcutValues.Arguments"/>). A key
-    /// with a range that opens an address gets the number in place of {value} in the address. No text from a request
-    /// reaches either.
+    /// with a range that opens an address gets the number in place of {value} in the address. Nothing the phone sent
+    /// reaches the command line: a number becomes the agent's own text for an argument of its own, and text sent with
+    /// the run goes into the program's environment (<see cref="ShortcutTexts.Variable"/>).
     /// </summary>
-    internal static ProcessStartInfo StartInfo(Shortcut sc, CheckedValue? value)
+    internal static ProcessStartInfo StartInfo(Shortcut sc, CheckedValue? value, CheckedText? text = null)
     {
         ProcessStartInfo psi;
-        if (sc.Value is null) psi = new ProcessStartInfo(Home(sc.Cmd), Home(sc.Args ?? "")) { UseShellExecute = true };
+        if (sc.Value is null && text is null) psi = new ProcessStartInfo(Home(sc.Cmd), Home(sc.Args ?? "")) { UseShellExecute = true };
         else if (ShortcutValues.Program(sc.Cmd, sc.Cwd) is { } program)
         {
             psi = new ProcessStartInfo(program) { UseShellExecute = false };
             foreach (var arg in ShortcutValues.Arguments(sc.Args, value)) psi.ArgumentList.Add(Home(arg));
+            // the text travels in the environment, never on the command line: what the phone sent must not become a
+            // word, a quote or a space of its own
+            if (text is not null) psi.Environment[ShortcutTexts.Variable] = text.Text;
         }
         else
         {
             // checked as a program or an address a moment ago: if it is neither now (the file went away), fail rather than
-            // open it without the number
-            if (value is not null && !(ShortcutValues.IsAddress(sc.Cmd) && sc.Cmd.Contains(ShortcutValues.Placeholder, StringComparison.Ordinal)))
+            // open it without the number; text has no place on an address at all
+            if (text is not null || (value is not null && !(ShortcutValues.IsAddress(sc.Cmd) && sc.Cmd.Contains(ShortcutValues.Placeholder, StringComparison.Ordinal))))
                 throw new InvalidOperationException("the shortcut's program is not there any more");
             var address = sc.Cmd.Replace(ShortcutValues.Placeholder, value?.Text ?? "", StringComparison.Ordinal);
             psi = new ProcessStartInfo(Home(address), Home(ShortcutValues.WithoutPlaceholder(sc.Args) ?? "")) { UseShellExecute = true };
@@ -381,9 +389,9 @@ public static class Shortcuts
         return psi;
     }
 
-    private static void Start(Shortcut sc, CheckedValue? value)
+    private static void Start(Shortcut sc, CheckedValue? value, CheckedText? text)
     {
-        var psi = StartInfo(sc, value);
+        var psi = StartInfo(sc, value, text);
         if (TestStart.Value is { } test) { test(psi); return; }
 #if WINDOWS
         LetTheNewWindowComeForward();
@@ -392,7 +400,7 @@ public static class Shortcuts
             Process.Start(psi);
         }
         // a stand-in starts without arguments, so a key run with a number fails instead of dropping it
-        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 2 /* not found */ && value is null && TerminalStandIns(sc.Cmd)
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 2 /* not found */ && value is null && text is null && TerminalStandIns(sc.Cmd)
             .Select(t => Path.Combine(Environment.SystemDirectory, t == "powershell.exe" ? @"WindowsPowerShell\v1.0\powershell.exe" : t))
             .FirstOrDefault(File.Exists) is { } alt)
         {
@@ -400,7 +408,7 @@ public static class Shortcuts
         }
 #else
         // a missing program does not throw here: .NET hands the name to xdg-open, which fails on its own
-        if (value is null && TerminalStandIns(sc.Cmd, Environment.GetEnvironmentVariable("TERMINAL")) is { Length: > 0 } alts && Sh.Which(sc.Cmd) is null
+        if (value is null && text is null && TerminalStandIns(sc.Cmd, Environment.GetEnvironmentVariable("TERMINAL")) is { Length: > 0 } alts && Sh.Which(sc.Cmd) is null
             && alts.Select(Sh.Which).FirstOrDefault(p => p is not null) is { } alt)
         {
             StartStandIn(alt, sc);

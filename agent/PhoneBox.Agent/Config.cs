@@ -768,6 +768,12 @@ public sealed class Shortcut
     /// send with a run, and its range. Only for keys that start a program or open an address; null = no value accepted.
     /// </summary>
     public ShortcutValue? Value { get; set; }
+    /// <summary>
+    /// Text the phone may send with a run (<c>POST /api/run/{id}?text=</c>): the agent hands it to the program in the
+    /// environment variable PBX_TEXT, never on its command line. Only for keys that start a program found on this
+    /// computer; false = the key takes no text.
+    /// </summary>
+    public bool Text { get; set; }
 }
 
 /// <summary>The range a shortcut's value must be in: from <see cref="Min"/> to <see cref="Max"/>, in steps of <see cref="Step"/> from Min.</summary>
