@@ -168,11 +168,12 @@ test('each key has its own pace', async ({ page }) => {
 
 test('what is not a finite number, or not a key, is not sent', async ({ page }) => {
   const frame = await open(page);
-  await frame.evaluate(() => { phonebox.run('seek', 'abc'); phonebox.run('seek', Infinity); phonebox.run('nope', 5); phonebox.run('seek', '12'); });
-  // a numeric string counts as its number; the others are dropped before they leave the page
-  await expect.poll(() => sent(page)).toEqual(['seek?value=12']);
+  await frame.evaluate(() => { phonebox.run('seek', Infinity); phonebox.run('seek', NaN); phonebox.run('seek', { a: 1 }); phonebox.run('seek', true); phonebox.run('nope', 5); });
+  // a number is the only thing that goes with a run (a string is text now, in html-run-text.spec.js); the rest are
+  // dropped before they leave the page
+  await expect.poll(() => sent(page)).toEqual([]);
   await page.waitForTimeout(500);
-  expect(await sent(page)).toEqual(['seek?value=12']);
+  expect(await sent(page)).toEqual([]);
 });
 
 test("the page's arithmetic noise is rounded off before the number leaves the panel", async ({ page }) => {

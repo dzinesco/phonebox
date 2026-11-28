@@ -6,19 +6,22 @@ import { canKillAnywhere, dialEl, every } from './helpers.js';
 // Your own HTML / CSS / JavaScript in a sandboxed iframe (no access to the panel, the agent or the phone). It gets
 // the panel's data through window.phonebox: phonebox.on('state' | 'push' | 'weather' | 'work' | 'quotas', fn),
 // phonebox.data, and may ask for phonebox.run(shortcutId), phonebox.run(shortcutId, number) (for a key whose settings
-// give a value range, #677) or phonebox.goto(page).
+// give a value range, #677), phonebox.run(shortcutId, text) (for a key whose settings ask for text) or
+// phonebox.goto(page).
 // A dragged slider calls run(id, value) for every move. The prelude sends one value per key at most every VALUE_GAP ms,
 // always the newest, and the last one when the moves stop, so the key ends where the slider did. The agent itself
 // refuses more than 4 values a second for one key (429). The pace runs on performance.now(), so a change of the wall
 // clock cannot hold a value back; each value carries when it was asked for (timeOrigin + now, a time every frame
 // shares, and never the same twice in one frame), so the panel can drop one that another widget has already overtaken. A value still held back when the
 // widget goes away (the layout is rebuilt on a turn of the phone) is sent as the frame unloads.
+// Text is a message, not a file: the frame sends at most 500 characters, the cap the agent applies, and drops a
+// longer one, so the frame and the agent agree on what a message is. It goes to the agent and nowhere else.
 export const VALUE_GAP = 300;
 export const HTML_PRELUDE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark"><style>:root{color-scheme:dark}html,body{margin:0;height:100%;background:transparent;color:#eef2f6;font-family:Roboto,"Segoe UI",system-ui,sans-serif;overflow:hidden}</style>
 <script>(function(){var subs={},data={},vals=Object.create(null),last=0,post=function(m){m.frame='__PB_FRAME__';parent.postMessage(m,'*')};window.phonebox={data:data,
 on:function(k,f){(subs[k]=subs[k]||[]).push(f);if(data[k]!==undefined)try{f(data[k])}catch(e){console.error(e)}},
-run:function(id,v){id=String(id);if(v===undefined||v===null)return post({phonebox:'run',id:id});v=Number(v);if(!isFinite(v))return;
+run:function(id,v){id=String(id);if(v===undefined||v===null)return post({phonebox:'run',id:id});if(typeof v==='string'){if(v.length>500)return;return post({phonebox:'run',id:id,text:v})}if(typeof v!=='number'||!isFinite(v))return;
 var now=performance.now(),q=vals[id]||(vals[id]={at:-1e9});q.v=v;q.asked=last=Math.max(performance.timeOrigin+now,last+0.001);if(q.timer)return;var wait=q.at+${VALUE_GAP}-now;
 if(wait<=0){q.at=now;return post({phonebox:'run',id:id,value:v,asked:q.asked})}
 q.timer=setTimeout(function(){q.timer=0;q.at=performance.now();post({phonebox:'run',id:id,value:q.v,asked:q.asked})},wait)},
@@ -89,6 +92,17 @@ function pumpValue(id, st) {
     });
 }
 
+// The text of a run: to the agent and nowhere else. The agent refuses a key that takes no text (400) and a text over
+// its cap; the panel says it as it says a refused number, without the text itself.
+function runText(id, text) {
+  api('/run/' + encodeURIComponent(id) + '?text=' + encodeURIComponent(text), 'POST', 5000)
+    .then(() => null, (err) => err?.status ?? 0)
+    .then((status) => {
+      if (status === 400 || status === 429) toast(t('panel.valueRefused'), 'err');
+      else if (status !== null) toast(t('panel.pcNoAnswer'), 'err');
+    });
+}
+
 W.html = {
   needs: HTML_KINDS,
   create(box, { o }) {
@@ -112,9 +126,10 @@ W.html = {
     const onMsg = (e) => {
       if (!e.data || (e.source !== frame.contentWindow && e.data.frame !== token)) return;
       const m = e.data;
-      if (gone && !(m.phonebox === 'run' && 'value' in m)) return;
+      if (gone && !(m.phonebox === 'run' && ('value' in m || 'text' in m))) return;
       if (m.phonebox === 'run' && (cfg.shortcuts || []).some((s) => s.id === m.id)) {
-        if (!('value' in m)) { haptic(); api('/run/' + encodeURIComponent(m.id), 'POST', 5000).catch(() => toast(t('panel.pcNoAnswer'), 'err')); }
+        if ('text' in m) { if (typeof m.text === 'string') runText(m.id, m.text); }
+        else if (!('value' in m)) { haptic(); api('/run/' + encodeURIComponent(m.id), 'POST', 5000).catch(() => toast(t('panel.pcNoAnswer'), 'err')); }
         else if (typeof m.value === 'number' && Number.isFinite(m.value)) runValue(m.id, m.value, m.asked);
       }
       if (m.phonebox === 'goto') gotoPageRef(m.page);
@@ -122,7 +137,7 @@ W.html = {
     window.addEventListener('message', onMsg);
     return {
       update(kind) { if (HTML_KINDS.includes(kind)) send(kind); },
-      // a moment more for the value a removed frame sends as it unloads
+      // a moment more for the value or the text a removed frame sends as it unloads
       destroy() { gone = true; setTimeout(() => window.removeEventListener('message', onMsg), 1000); },
     };
   },
